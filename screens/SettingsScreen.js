@@ -223,7 +223,7 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,
     position: "absolute",
-    bottom: 40,//0
+    bottom: 0,
     width: "100%",
     borderTopWidth: 1,
   },
@@ -231,7 +231,7 @@ const styles = StyleSheet.create({
   modalTitle: {
     fontSize: 18,
     fontWeight: "600",
-    marginBottom: 20,
+    marginBottom: 30,
   },
 
   modalOption: {
@@ -239,6 +239,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     paddingVertical: 14,
     gap: 12,
+    bottom: 15,
   },
 
   modalText: {

@@ -1,239 +1,278 @@
 // screens/StopwatchScreen.js
-import React, { useContext, useEffect, useRef, useState } from "react";
-import {
-  View,
-  Text,
-  TouchableOpacity,
-  StyleSheet,
-  FlatList,
-} from "react-native";
-import { ThemeContext } from "../src/context/ThemeContext";
+import React, { useState, useEffect, useRef, useContext } from "react";
+import { View, Text, TouchableOpacity, StyleSheet, AppState, Platform } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import FlipUnit from "../src/components/FlipUnit";
+import { ArrowLeft, Play, Pause, Refresh } from "iconsax-react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as Notifications from "expo-notifications";
+import { ThemeContext } from "../src/context/ThemeContext";
 
-export default function StopwatchScreen() {
+/*
+  IMPORTANT TESTING NOTE:
+  - Notification action buttons (categories) *require* a standalone build or a custom dev client.
+    They won't reliably trigger the response handler inside Expo Go.
+  - To test fully: create an Expo dev client / standalone build (expo run:android / expo run:ios or eas build).
+*/
+
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldShowAlert: true,
+    shouldPlaySound: false,
+    shouldSetBadge: false,
+  }),
+});
+
+// Simple toast replacement (replace with your app toast)
+const showAppNotification = (msg) => {
+  console.log("TOAST:", msg);
+};
+
+export default function StopwatchScreen({ navigation }) {
   const { colors } = useContext(ThemeContext);
 
-  const startRef = useRef(null);
-  const elapsedRef = useRef(0);
-  const rafRef = useRef(null);
-
   const [running, setRunning] = useState(false);
-  const [display, setDisplay] = useState({ h: "00", m: "00", s: "00" });
-  const [laps, setLaps] = useState([]);
+  const [elapsed, setElapsed] = useState(0); // seconds
+  const intervalRef = useRef(null);
+  const appState = useRef(AppState.currentState);
+  const notificationIdRef = useRef(null);
+  const responseListenerRef = useRef(null);
 
-  const pad2 = (n) => String(n).padStart(2, "0");
-
-  const updateDisplayFromMs = (ms) => {
-    const totalSec = Math.floor(ms / 1000);
-    const s = totalSec % 60;
-    const m = Math.floor((totalSec / 60) % 60);
-    const h = Math.floor(totalSec / 3600);
-
-    setDisplay({ h: pad2(h), m: pad2(m), s: pad2(s) });
-  };
-
+  // ---- register actions & channel on mount ----
   useEffect(() => {
-    const tick = () => {
-      const now = Date.now();
-      const elapsed = (now - startRef.current) + elapsedRef.current;
-      updateDisplayFromMs(elapsed);
-      rafRef.current = requestAnimationFrame(tick);
+    (async () => {
+      // request permission
+      const { status } = await Notifications.requestPermissionsAsync();
+      if (status !== "granted") {
+        showAppNotification("Notifications permission denied.");
+      }
+
+      // Android: create channel to ensure high importance
+      if (Platform.OS === "android") {
+        await Notifications.setNotificationChannelAsync("stopwatch-channel", {
+          name: "Stopwatch",
+          importance: Notifications.AndroidImportance.MAX,
+          sound: null,
+        });
+      }
+
+      // Register category with action identifiers
+      // Note: setNotificationCategoryAsync is required for iOS action buttons and for
+      // expo to map categories — still, action behavior depends on platform/build.
+      await Notifications.setNotificationCategoryAsync("stopwatchActions", [
+        {
+          identifier: "PAUSE_RESUME",
+          buttonTitle: "Pause/Resume",
+          options: { opensAppToForeground: true },
+        },
+        {
+          identifier: "RESET",
+          buttonTitle: "Reset",
+          options: { opensAppToForeground: true, isDestructive: true },
+        },
+      ]);
+    })();
+  }, []);
+
+  // ---- load persisted elapsed on mount ----
+  useEffect(() => {
+    (async () => {
+      try {
+        const saved = await AsyncStorage.getItem("stopwatchElapsed");
+        if (saved) setElapsed(Number(saved));
+      } catch (e) {
+        console.log("Load saved elapsed error", e);
+      }
+    })();
+  }, []);
+
+  // ---- persist elapsed whenever it changes ----
+  useEffect(() => {
+    AsyncStorage.setItem("stopwatchElapsed", String(elapsed)).catch((e) =>
+      console.log("save err", e)
+    );
+  }, [elapsed]);
+
+  // ---- appstate save on background ----
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (next) => {
+      if (appState.current.match(/active/) && next.match(/inactive|background/)) {
+        AsyncStorage.setItem("stopwatchElapsed", String(elapsed)).catch(() =>
+          null
+        );
+      }
+      appState.current = next;
+    });
+    return () => sub.remove();
+  }, [elapsed]);
+
+  // ---- notification response listener (actions) ----
+  useEffect(() => {
+    // add listener once
+    responseListenerRef.current =
+      Notifications.addNotificationResponseReceivedListener((response) => {
+        try {
+          const actionId = response.actionIdentifier; // e.g. "PAUSE_RESUME" or "RESET" or "default"
+          console.log("Notification action pressed:", actionId, response);
+          if (actionId === "PAUSE_RESUME") {
+            setRunning((p) => !p);
+          } else if (actionId === "RESET") {
+            handleReset();
+          } else {
+            // tapped the notification body
+            // bring app to foreground; optional handling
+            console.log("Notification tapped (body)");
+          }
+        } catch (err) {
+          console.log("response handler error", err);
+        }
+      });
+
+    return () => {
+      if (responseListenerRef.current) {
+        responseListenerRef.current.remove?.();
+        responseListenerRef.current = null;
+      }
     };
+  }, []);
 
+  // ---- interval and notification updating ----
+  useEffect(() => {
     if (running) {
-      startRef.current = Date.now();
-      rafRef.current = requestAnimationFrame(tick);
+      // start ticking
+      intervalRef.current = setInterval(() => setElapsed((p) => p + 1), 1000);
     } else {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      // stop ticking
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
     }
 
-    return () => rafRef.current && cancelAnimationFrame(rafRef.current);
-  }, [running]);
+    // refresh notification each time running or elapsed changes
+    refreshNotification().catch((e) => console.log("refresh notif err", e));
 
-  const handleStartPause = () => {
-    if (running) {
-      const now = Date.now();
-      elapsedRef.current = (now - startRef.current) + elapsedRef.current;
-      setRunning(false);
-    } else {
-      startRef.current = Date.now();
-      setRunning(true);
+    return () => {
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
+    };
+  }, [running, elapsed]);
+
+  // ---- format helpers ----
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const formatTime = (s) => {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    return `${pad2(h)}:${pad2(m)}:${pad2(sec)}`;
+  };
+
+  // ---- create/update persistent notification ----
+  const refreshNotification = async () => {
+    try {
+      // dismiss previous if exists (so we update the body/buttons)
+      if (notificationIdRef.current) {
+        try {
+          await Notifications.dismissNotificationAsync(notificationIdRef.current);
+        } catch (e) {
+          // dismiss may fail on some platforms/SDK combos - ignore
+          // console.log("dismiss err", e);
+        }
+        notificationIdRef.current = null;
+      }
+
+      // Schedule a new immediate notification with the category/actions
+      const content = {
+        title: running ? "Stopwatch — Running" : "Stopwatch — Paused",
+        body: formatTime(elapsed), // <-- live time shown here
+        categoryIdentifier: "stopwatchActions",
+        // Android channel (ensure channelId exists)
+        _displayInForeground: true,
+      };
+
+      // On Android, provide channelId explicitly
+      if (Platform.OS === "android") {
+        content.android = { channelId: "stopwatch-channel", sticky: true, priority: "max" };
+      }
+
+      const id = await Notifications.scheduleNotificationAsync({
+        content,
+        trigger: null,
+      });
+
+      notificationIdRef.current = id;
+      // console.log("notif scheduled id", id);
+    } catch (err) {
+      console.log("refreshNotification error:", err);
     }
   };
 
-  const handleReset = () => {
+  // ---- remove notification ----
+  const removeNotification = async () => {
+    if (notificationIdRef.current) {
+      try {
+        await Notifications.dismissNotificationAsync(notificationIdRef.current);
+      } catch (e) {
+        // ignore
+      }
+      notificationIdRef.current = null;
+    }
+  };
+
+  // ---- button handlers ----
+  const handleStartPause = () => setRunning((p) => !p);
+
+  const handleReset = async () => {
     setRunning(false);
-    elapsedRef.current = 0;
-    updateDisplayFromMs(0);
-    setLaps([]);
+    setElapsed(0);
+    try {
+      await AsyncStorage.removeItem("stopwatchElapsed");
+    } catch (e) {}
+    await removeNotification();
   };
 
-  const handleLap = () => {
-    const now = running
-      ? (Date.now() - startRef.current) + elapsedRef.current
-      : elapsedRef.current;
-
-    const totalSec = Math.floor(now / 1000);
-    const s = totalSec % 60;
-    const m = Math.floor((totalSec / 60) % 60);
-    const h = Math.floor(totalSec / 3600);
-
-    const label = `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
-    setLaps((prev) => [{ id: String(Date.now()), label }, ...prev]);
-  };
+  // ---- UI render ----
+  const { text } = colors || { text: "#fff" };
 
   return (
-    <SafeAreaView style={[styles.container, { backgroundColor: colors.bg }]}>
-      <View style={styles.center}>
-        <Text style={[styles.title, { color: colors.text }]}>Stopwatch</Text>
-
-        {/* Flip clock */}
-        <View style={styles.flipRow}>
-          <FlipUnit value={display.h} size={86} background={colors.card} foreground={colors.text} />
-          <Text style={[styles.sep, { color: colors.text }]}>:</Text>
-
-          <FlipUnit value={display.m} size={86} background={colors.card} foreground={colors.text} />
-          <Text style={[styles.sep, { color: colors.text }]}>:</Text>
-
-          <FlipUnit value={display.s} size={86} background={colors.card} foreground={colors.text} />
-        </View>
-
-        {/* Controls */}
-        <View style={styles.controls}>
-          <TouchableOpacity
-            style={[styles.controlBtn, { borderColor: colors.border }]}
-            onPress={handleStartPause}
-          >
-            <Text style={[styles.controlText, { color: colors.text }]}>
-              {running ? "Pause" : "Start"}
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.controlBtn, { borderColor: colors.border }]}
-            onPress={handleLap}
-            disabled={!running}
-          >
-            <Text style={[styles.controlText, { color: colors.text }]}>Lap</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.controlBtn, { borderColor: colors.border }]}
-            onPress={handleReset}
-          >
-            <Text style={[styles.controlText, { color: colors.text }]}>Reset</Text>
-          </TouchableOpacity>
-        </View>
+    <SafeAreaView style={[styles.container, { backgroundColor: colors?.bg }]}>
+      <View style={styles.headerRow}>
+        <TouchableOpacity style={styles.backBtn} onPress={() => navigation.goBack()}>
+          <ArrowLeft size={26} color={colors?.text} />
+          <Text style={[styles.headerTitle, { color: colors?.text }]}>Stopwatch</Text>
+        </TouchableOpacity>
       </View>
 
-      {/* LAP LIST */}
-      <View style={[styles.lapContainer, { borderTopColor: colors.border }]}>
-        <Text style={[styles.lapTitle, { color: colors.subText }]}>Laps</Text>
+      <View style={styles.timerContainer}>
+        <Text style={[styles.timerText, { color: colors?.text, fontFamily: "Digital7" }]}>
+          {formatTime(elapsed)}
+        </Text>
+      </View>
 
-        <FlatList
-          data={laps}
-          keyExtractor={(item) => item.id}
-          contentContainerStyle={{ paddingBottom: 30 }}
-          renderItem={({ item, index }) => (
-            <View
-              style={[
-                styles.lapRow,
-                {
-                  borderColor: colors.border,
-                  backgroundColor: colors.card,
-                },
-              ]}
-            >
-              <Text style={[styles.lapIndex, { color: colors.text }]}>
-                {laps.length - index}
-              </Text>
-              <Text style={[styles.lapLabel, { color: colors.text }]}>
-                {item.label}
-              </Text>
-            </View>
-          )}
-        />
+      <View style={styles.controlsRow}>
+        <TouchableOpacity
+          style={[styles.controlBtn, { backgroundColor: colors?.card }]}
+          onPress={handleStartPause}
+        >
+          {running ? <Pause size={32} color={colors?.text} /> : <Play size={32} color={colors?.text} />}
+        </TouchableOpacity>
+
+        <TouchableOpacity style={[styles.controlBtn, { backgroundColor: colors?.card }]} onPress={handleReset}>
+          <Refresh size={32} color={colors?.text} />
+        </TouchableOpacity>
       </View>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1 },
-
-  center: {
-    alignItems: "center",
-    paddingTop: 20,
-  },
-
-  title: {
-    fontSize: 28,
-    fontWeight: "700",
-    marginBottom: 18,
-  },
-
-  flipRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    marginBottom: 20,
-  },
-
-  sep: {
-    fontSize: 38,
-    fontWeight: "700",
-    paddingHorizontal: 6,
-  },
-
-  controls: {
-    flexDirection: "row",
-    gap: 12,
-    marginTop: 12,
-  },
-
-  controlBtn: {
-    paddingVertical: 12,
-    paddingHorizontal: 18,
-    borderWidth: 1,
-    borderRadius: 12,
-  },
-
-  controlText: {
-    fontSize: 16,
-    fontWeight: "600",
-  },
-
-  /* LAP SECTION */
-  lapContainer: {
-    flex: 1,
-    marginTop: 20,
-    borderTopWidth: 1,
-    paddingHorizontal: 20,
-  },
-
-  lapTitle: {
-    fontSize: 18,
-    fontWeight: "600",
-    marginVertical: 10,
-  },
-
-  lapRow: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    paddingVertical: 14,
-    paddingHorizontal: 18,
-    borderWidth: 1,
-    borderRadius: 12,
-    marginBottom: 10,
-  },
-
-  lapIndex: {
-    fontSize: 16,
-    fontWeight: "700",
-  },
-
-  lapLabel: {
-    fontSize: 16,
-    fontWeight: "600",
-  },
+  container: { flex: 1, paddingHorizontal: 18, paddingTop: 20 },
+  headerRow: { flexDirection: "row", alignItems: "center", marginBottom: 40 },
+  backBtn: { flexDirection: "row", alignItems: "center", gap: 10 },
+  headerTitle: { fontSize: 20, fontWeight: "700" },
+  timerContainer: { flex: 1, justifyContent: "center", alignItems: "center" },
+  timerText: { fontSize: 76 },
+  controlsRow: { flexDirection: "row", justifyContent: "space-evenly", marginBottom: 40 },
+  controlBtn: { padding: 22, borderRadius: 50, alignItems: "center", justifyContent: "center" },
 });
